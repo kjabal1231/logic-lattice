@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: BUSL-1.1
+
+use nodedb_sql::types::{KvInsertIntent, SqlExpr, SqlValue, VectorPrimaryRow};
+
+use crate::bridge::envelope::PhysicalPlan;
+use crate::bridge::physical_plan::*;
+use crate::types::{TenantId, VShardId};
+
+use super::super::super::physical::{PhysicalTask, PostSetOp};
+use super::super::convert::ConvertContext;
+use super::super::value::{
+    assignments_to_update_values, sql_value_to_bytes, sql_value_to_nodedb_value,
+    write_msgpack_map_header, write_msgpack_str, write_msgpack_value,
+};
+use super::insert::assign_for_pk;
+
+pub(in super::super) fn convert_kv_insert(
+    collection: &str,
+    entries: &[(SqlValue, Vec<(String, SqlValue)>)],
+    ttl_secs: u64,
+    intent: KvInsertIntent,
+    on_conflict_updates: &[(String, SqlExpr)],
+    tenant_id: TenantId,
+    ctx: &ConvertContext,
+) -> crate::Result<Vec<PhysicalTask>> {
+    let coll_qualified = super::super::convert::db_qualified(ctx.database_id, collection);
+    let collection = coll_qualified.as_str();
+    let update_values = if on_conflict_updates.is_empty() {
+        Vec::new()
+    } else {
+        assignments_to_update_values(on_conflict_updates)?
+    };
+    let vshard = VShardId::from_collection_in_database(ctx.database_id, collection);
+    let ttl_ms = ttl_secs * 1000;
+    let mut tasks = Vec::with_capacity(entries.len());
+    for (key_val, value_cols) in entries {
+        let key = sql_value_to_bytes(key_val);
+        let value = if value_cols.len() == 1 && value_cols[0].0 == "value" {
+            sql_value_to_bytes(&value_cols[0].1)
+        } else {
+            let mut buf = Vec::with_capacity(value_cols.len() * 32);
+            write_msgpack_map_header(&mut buf, value_cols.len());
+            for (col, val) in value_cols {
+                write_msgpack_str(&mut buf, col);
+                write_msgpack_value(&mut buf, val);
+            }
+            buf
+        };
+        let surrogate = assign_for_pk(ctx, collection, &key)?;
+        let op = match intent {
+            KvInsertIntent::Insert => KvOp::Insert {
+                collection: collection.into(),
+                key,
+                value,
+                ttl_ms,
+                surrogate,
+            },
+            KvInsertIntent::InsertIfAbsent => KvOp::InsertIfAbsent {
+                collection: collection.into(),
+                key,
+                value,
+                ttl_ms,
+                surrogate,
+            },
+            KvInsertIntent::Put if !update_values.is_empty() => KvOp::InsertOnConflictUpdate {
+                collection: collection.into(),
+                key,
+                value,
+                ttl_ms,
+                updates: update_values.clone(),
+                surrogate,
+            },
+            KvInsertIntent::Put => KvOp::Put {
+                collection: collection.into(),
+                key,
+                value,
+                ttl_ms,
+                surrogate,
+            },
+        };
+        tasks.push(PhysicalTask {
+            tenant_id,
+            vshard_id: vshard,
+            database_id: ctx.database_id,
+            plan: PhysicalPlan::Kv(op),
+            post_set_op: PostSetOp::None,
+        });
+    }
+    Ok(tasks)
+}
+
+pub(in super::super) fn convert_vector_primary_insert(
+    collection: &str,
+    field: &str,
+    quantization: nodedb_types::VectorQuantization,
+    payload_indexes: &[(String, nodedb_types::PayloadIndexKind)],
+    rows: &[VectorPrimaryRow],
+    tenant_id: TenantId,
+    ctx: &ConvertContext,
+) -> crate::Result<Vec<PhysicalTask>> {
+    let coll_qualified = super::super::convert::db_qualified(ctx.database_id, collection);
+    let collection = coll_qualified.as_str();
+    let vshard = VShardId::from_collection_in_database(ctx.database_id, collection);
+    let mut tasks = Vec::with_capacity(rows.len());
+    for row in rows {
+        // Enforce per-tenant vector dimension quota before building any task.
+        // 0 means unlimited.
+        if ctx.max_vector_dim > 0 {
+            let dim = row.vector.len() as u32;
+            if dim > ctx.max_vector_dim {
+                return Err(crate::Error::TenantVectorDimExceeded {
+                    dim,
+                    limit: ctx.max_vector_dim,
+                });
+            }
+        }
+        let pk_bytes: Vec<u8> = row
+            .vector
+            .iter()
+            .take(4)
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let surrogate = assign_for_pk(ctx, collection, &pk_bytes)?;
+
+        let payload = if row.payload_fields.is_empty() {
+            Vec::new()
+        } else {
+            let value_map: std::collections::HashMap<String, nodedb_types::Value> = row
+                .payload_fields
+                .iter()
+                .map(|(k, v)| (k.clone(), sql_value_to_nodedb_value(v)))
+                .collect();
+            zerompk::to_msgpack_vec(&value_map).unwrap_or_default()
+        };
+
+        tasks.push(PhysicalTask {
+            tenant_id,
+            vshard_id: vshard,
+            database_id: ctx.database_id,
+            plan: PhysicalPlan::Vector(VectorOp::DirectUpsert {
+                collection: collection.to_string(),
+                field: field.to_string(),
+                surrogate,
+                vector: row.vector.clone(),
+                payload,
+                quantization,
+                payload_indexes: payload_indexes.to_vec(),
+            }),
+            post_set_op: PostSetOp::None,
+        });
+    }
+    Ok(tasks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::convert::ConvertContext;
+    use nodedb_sql::types::VectorPrimaryRow;
+    use nodedb_types::VectorQuantization;
+
+    fn make_ctx(max_vector_dim: u32) -> ConvertContext {
+        ConvertContext {
+            retention_registry: None,
+            array_catalog: None,
+            credentials: None,
+            wal: None,
+            surrogate_assigner: None,
+            cluster_enabled: false,
+            bitemporal_retention_registry: None,
+            max_vector_dim,
+            database_id: crate::types::DatabaseId::DEFAULT,
+        }
+    }
+
+    fn row(dim: usize) -> VectorPrimaryRow {
+        VectorPrimaryRow {
+            surrogate: nodedb_types::Surrogate::ZERO,
+            vector: vec![0.0f32; dim],
+            payload_fields: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn tenant_vector_dim_under_bound_succeeds() {
+        let ctx = make_ctx(128);
+        let rows = vec![row(64), row(128)];
+        let result = super::convert_vector_primary_insert(
+            "vecs",
+            "emb",
+            VectorQuantization::None,
+            &[],
+            &rows,
+            crate::types::TenantId::new(1),
+            &ctx,
+        );
+        assert!(result.is_ok(), "dimensions under/at cap must succeed");
+    }
+
+    #[test]
+    fn tenant_vector_dim_exceeded_rejected() {
+        let ctx = make_ctx(64);
+        let rows = vec![row(65)];
+        let result = super::convert_vector_primary_insert(
+            "vecs",
+            "emb",
+            VectorQuantization::None,
+            &[],
+            &rows,
+            crate::types::TenantId::new(1),
+            &ctx,
+        );
+        match result {
+            Err(crate::Error::TenantVectorDimExceeded { dim, limit }) => {
+                assert_eq!(dim, 65);
+                assert_eq!(limit, 64);
+            }
+            other => panic!("expected TenantVectorDimExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tenant_vector_dim_zero_means_unlimited() {
+        let ctx = make_ctx(0); // 0 = unlimited
+        let rows = vec![row(99999)];
+        let result = super::convert_vector_primary_insert(
+            "vecs",
+            "emb",
+            VectorQuantization::None,
+            &[],
+            &rows,
+            crate::types::TenantId::new(1),
+            &ctx,
+        );
+        assert!(result.is_ok(), "limit=0 means unlimited, must succeed");
+    }
+}
